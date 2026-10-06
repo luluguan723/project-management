@@ -384,6 +384,8 @@
   .task.done-later .task-title { text-decoration: line-through; text-decoration-color: #8e8e93; color: #8e8e93; }
   .task.archived { opacity: 0.4; }
   .task.archived .task-title { color: #8e8e93; }
+  .task.carried-over { opacity: 0.45; }
+  .task.carried-over .task-title { color: #8e8e93; text-decoration: none; }
   .task.in-series .task-title::after { content: " ↺"; color: #8e8e93; font-size: 10px; }
   .task.dragging { opacity: 0.4; }
   .task.selected {
@@ -1055,9 +1057,17 @@ function carriedForward(t) {
 function addProject(name, color) {
   const existing = state.projects.find(p => p.name.toLowerCase() === name.toLowerCase());
   if (existing) {
-    // Projects are global: make sure it's active in every tab.
-    state.months.forEach(m => { if (!existing.months.includes(m)) existing.months.push(m); });
+    // Don't silently no-op on a name that's already taken — pull that project
+    // into the month being viewed, honour the colour that was picked, and say
+    // which of the two happened.
+    const already = existing.months.includes(state.activeMonth);
+    if (!already) existing.months.push(state.activeMonth);
+    const hex = normalizeHex(color);
+    if (hex && hex !== existing.color) existing.color = hex;
     saveState();
+    showToast(already
+      ? `"${existing.name}" is already in ${monthLabel(state.activeMonth)}`
+      : `"${existing.name}" already exists — pulled it into ${monthLabel(state.activeMonth)}`);
     return existing.id;
   }
   const id = uid();
@@ -1412,6 +1422,50 @@ function carryProjectsToMonth(targetMonth, sourceMonth) {
   });
 }
 
+function firstDayOfMonth(mKey) { return `${mKey}-01`; }
+
+// The month immediately before `targetMonth` among the months that exist.
+// Falls back to the nearest later month when the new month is the earliest one.
+function neighborMonthFor(targetMonth) {
+  const others = state.months.filter(m => m !== targetMonth).sort();
+  const earlier = others.filter(m => m < targetMonth);
+  if (earlier.length) return earlier[earlier.length - 1];
+  return others[0] || null;
+}
+
+// Copy still-open work (todo + doing) into a newly created month. The original
+// stays put, grayed out, so the old month keeps its record of what was planned.
+// Everything lands on day 1 of the new month.
+function carryUnfinishedToMonth(targetMonth, sourceMonth) {
+  if (!sourceMonth || sourceMonth === targetMonth) return 0;
+  const landing = firstDayOfMonth(targetMonth);
+  const movers = state.tasks.filter(t =>
+    sameMonth(t.date, sourceMonth) && t.status !== "done" && !t.archived
+  );
+  let carried = 0;
+  movers.forEach(t => {
+    // Already carried once and the copy is still alive — don't stack another.
+    if (t.carriedTo && state.tasks.some(x => x.id === t.carriedTo)) return;
+    const norm = normTitle(t.title);
+    const dupe = state.tasks.some(x =>
+      x.projectId === t.projectId && sameMonth(x.date, targetMonth) && normTitle(x.title) === norm
+    );
+    if (dupe) return;
+    const copy = { ...t, id: uid(), date: landing };
+    delete copy.groupId;
+    delete copy.archived;
+    delete copy.archivedAt;
+    delete copy.carriedTo;
+    state.tasks.push(copy);
+    attachToSeries(copy);
+    t.carriedTo = copy.id;
+    const proj = state.projects.find(p => p.id === t.projectId);
+    if (proj && !proj.months.includes(targetMonth)) proj.months.push(targetMonth);
+    carried++;
+  });
+  return carried;
+}
+
 function deleteMonth(m, skipConfirm = false) {
   if (state.months.length <= 1) {
     alert("Can't delete the only month — add another month first.");
@@ -1460,13 +1514,17 @@ function addNextFutureMonth() {
   const [y, m] = last.split("-").map(Number);
   const d = new Date(y, m, 1);
   const nk = monthKey(d);
-  const source = state.activeMonth || last;
   if (!state.months.includes(nk)) state.months.push(nk);
+  // Carry from the month that actually precedes the new one, not whichever
+  // tab happens to be open.
+  const source = neighborMonthFor(nk);
   carryProjectsToMonth(nk, source);
+  const carried = carryUnfinishedToMonth(nk, source);
   state.activeMonth = nk;
   state.anchorDate = isoDate(d);
   saveState();
   render();
+  if (carried) showToast(`Carried ${carried} open task${carried > 1 ? "s" : ""} from ${monthLabel(source)}`, "success");
 }
 
 function openMonthPickerDropdown(anchor) {
@@ -1494,15 +1552,20 @@ function openMonthPickerDropdown(anchor) {
     item.onmouseleave = () => item.style.background = "";
     item.onclick = () => {
       menu.remove();
-      const source = state.activeMonth;
       const isNew = !state.months.includes(opt);
       if (isNew) state.months.push(opt);
-      if (isNew) carryProjectsToMonth(opt, source);
+      let carried = 0, source = null;
+      if (isNew) {
+        source = neighborMonthFor(opt);
+        carryProjectsToMonth(opt, source);
+        carried = carryUnfinishedToMonth(opt, source);
+      }
       state.activeMonth = opt;
       const [y, m] = opt.split("-").map(Number);
       state.anchorDate = isoDate(new Date(y, m-1, 1));
       saveState();
       render();
+      if (carried) showToast(`Carried ${carried} open task${carried > 1 ? "s" : ""} from ${monthLabel(source)}`, "success");
     };
     menu.appendChild(item);
   });
@@ -2521,14 +2584,21 @@ function taskEl(t, proj) {
   const el = document.createElement("div");
   const completedLater = laterDoneInSeries(t);
   const onToday = isToday(t.date);
+  // Carried into a later month: gray this instance out, but only while the
+  // copy it was carried into still exists.
+  const carriedCopy = (!completedLater && t.status !== "done" && t.carriedTo)
+    ? state.tasks.find(x => x.id === t.carriedTo)
+    : null;
   el.className = "task"
     + (t.status === "done" ? " done" : "")
     + (completedLater && !onToday ? " done-later" : "")
+    + (carriedCopy && !onToday ? " carried-over" : "")
     + (t.archived && !onToday ? " archived" : "");
   if (selectedTaskIds.has(t.id)) el.classList.add("selected");
   const inSeries = !!t.seriesId && state.tasks.some(x => x.id !== t.id && x.seriesId === t.seriesId);
   if (inSeries) el.classList.add("in-series");
   if (completedLater) el.title = `Completed on ${completedLater.date}`;
+  else if (carriedCopy) el.title = `Carried forward to ${monthLabel(carriedCopy.date.slice(0, 7))}`;
   el.draggable = true;
   el.addEventListener("dragstart", (e) => {
     let ids;
@@ -2962,12 +3032,31 @@ function openTaskModal(prefill = {}) {
   const projSelect = modal.querySelector("#mProject");
   function refillProjects(selectId) {
     projSelect.innerHTML = "";
-    currentMonthProjects().forEach(p => {
+    const addOpts = (parent, list) => list.forEach(p => {
       const opt = document.createElement("option");
       opt.value = p.id;
       opt.textContent = p.name;
-      projSelect.appendChild(opt);
+      parent.appendChild(opt);
     });
+    const inMonth = currentMonthProjects();
+    const inMonthIds = new Set(inMonth.map(p => p.id));
+    // Projects living in other months are still offered here; saving pulls the
+    // chosen one into the task's month.
+    const elsewhere = state.projects.filter(p => !inMonthIds.has(p.id));
+    if (elsewhere.length === 0) {
+      addOpts(projSelect, inMonth);
+    } else {
+      if (inMonth.length) {
+        const g = document.createElement("optgroup");
+        g.label = monthLabel(state.activeMonth);
+        addOpts(g, inMonth);
+        projSelect.appendChild(g);
+      }
+      const g2 = document.createElement("optgroup");
+      g2.label = "Other months — picking one adds it here";
+      addOpts(g2, elsewhere);
+      projSelect.appendChild(g2);
+    }
     if (selectId) projSelect.value = selectId;
     else if (defaultProjectId) projSelect.value = defaultProjectId;
   }
@@ -3047,8 +3136,21 @@ function openProjectModal() {
   const modal = document.createElement("div");
   modal.className = "modal";
   const initial = COLORS[state.projects.length % COLORS.length];
+  const elsewhere = state.projects.filter(p => !p.months.includes(state.activeMonth));
   modal.innerHTML = `
-    <h2>New Project</h2>
+    <h2>Add Project</h2>
+    ${elsewhere.length ? `
+    <div class="form-group">
+      <label>Existing project</label>
+      <select id="pExisting">
+        <option value="">— Create a new one below —</option>
+        ${elsewhere.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join("")}
+      </select>
+      <div style="font-size:11px; color:#8e8e93; margin-top:4px;">
+        Pick one to pull it into ${escapeHtml(monthLabel(state.activeMonth))} instead of making a duplicate.
+      </div>
+    </div>` : ""}
+    <div id="pNewFields">
     <div class="form-group">
       <label>Name</label>
       <input id="pName" type="text" placeholder="Project name" autofocus />
@@ -3063,6 +3165,7 @@ function openProjectModal() {
         <input id="pPick" type="color" value="${initial}" style="width:42px; height:38px; padding:2px; border:1px solid #d2d2d7; border-radius:8px; cursor:pointer;" />
       </div>
     </div>
+    </div>
     <div class="modal-actions">
       <button class="btn btn-sec" id="pCancel">Cancel</button>
       <button class="btn" id="pSave">Create</button>
@@ -3072,8 +3175,28 @@ function openProjectModal() {
   document.body.appendChild(backdrop);
   backdrop.onclick = (e) => { if (e.target === backdrop) document.body.removeChild(backdrop); };
   const getColor = bindColorControls(modal, initial, () => {});
+  const existingSel = modal.querySelector("#pExisting");
+  const newFields = modal.querySelector("#pNewFields");
+  const saveBtn = modal.querySelector("#pSave");
+  if (existingSel) {
+    existingSel.onchange = () => {
+      const picking = !!existingSel.value;
+      newFields.style.display = picking ? "none" : "";
+      saveBtn.textContent = picking ? `Add to ${monthLabel(state.activeMonth)}` : "Create";
+    };
+  }
   modal.querySelector("#pCancel").onclick = () => document.body.removeChild(backdrop);
-  modal.querySelector("#pSave").onclick = () => {
+  saveBtn.onclick = () => {
+    if (existingSel && existingSel.value) {
+      const proj = state.projects.find(p => p.id === existingSel.value);
+      if (!proj) { alert("That project no longer exists."); return; }
+      if (!proj.months.includes(state.activeMonth)) proj.months.push(state.activeMonth);
+      saveState();
+      document.body.removeChild(backdrop);
+      render();
+      showToast(`Added "${proj.name}" to ${monthLabel(state.activeMonth)}`, "success");
+      return;
+    }
     const name = modal.querySelector("#pName").value.trim();
     if (!name) { alert("Please enter a name."); return; }
     const color = normalizeHex(getColor());
@@ -3083,7 +3206,7 @@ function openProjectModal() {
     render();
   };
   modal.querySelector("#pName").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") modal.querySelector("#pSave").click();
+    if (e.key === "Enter") saveBtn.click();
   });
 }
 
@@ -3398,6 +3521,7 @@ function openSettingsModal() {
           <button class="btn btn-sec" id="sPush" type="button" style="flex:1;">⬆ Push now</button>
           <button class="btn btn-sec" id="sSignOut" type="button" style="flex:1;">Sign out</button>
         </div>
+        <button class="btn btn-sec" id="sChangePw" type="button" style="width:100%; margin-top:6px;">Change password</button>
       ` : `
         <button class="btn" id="sSignIn" type="button" style="width:100%;">Sign in / create account</button>
       `}
@@ -3454,6 +3578,10 @@ function openSettingsModal() {
     modal.querySelector("#sSignOut").onclick = async () => {
       document.body.removeChild(backdrop);
       await signOut();
+    };
+    modal.querySelector("#sChangePw").onclick = () => {
+      document.body.removeChild(backdrop);
+      openNewPasswordModal();
     };
   } else {
     modal.querySelector("#sSignIn").onclick = () => {
@@ -4658,7 +4786,7 @@ async function handleQuickAdd(text) {
     if (!title || !date || !projectName) throw new Error("Missing fields from AI response.");
 
     const match = state.projects.find(p => p.name.toLowerCase() === projectName.toLowerCase());
-    const projectId = match ? addProject(match.name) : addProject(projectName);
+    const projectId = match ? match.id : addProject(projectName);
 
     const taskMonth = date.slice(0, 7);
     if (!state.months.includes(taskMonth)) state.months.push(taskMonth);
@@ -4804,6 +4932,80 @@ async function signOut() {
   openAuthModal();
 }
 
+// Where Supabase should send the user back to after a password-reset email.
+// This exact URL must be listed under Authentication -> URL Configuration ->
+// Redirect URLs in the Supabase dashboard, or the link will bounce.
+function recoveryRedirectUrl() {
+  return location.origin + location.pathname;
+}
+
+// Supabase strips the recovery hash once it has consumed it, so the event and
+// the URL are both checked — whichever we notice first wins.
+let recoveryHandled = false;
+function looksLikeRecoveryUrl() {
+  return /[#&?]type=recovery/.test(location.hash + location.search);
+}
+
+function openNewPasswordModal() {
+  if (document.querySelector(".newpw-backdrop")) return;
+  document.querySelectorAll(".auth-backdrop").forEach(el => el.remove());
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop newpw-backdrop";
+  const modal = document.createElement("div");
+  modal.className = "modal";
+  modal.innerHTML = `
+    <h2>Set a new password</h2>
+    <p style="font-size:13px; color:#6e6e73; margin-bottom:14px;">
+      This replaces your old password on every device.
+    </p>
+    <div class="form-group">
+      <label>New password</label>
+      <input id="nPw1" type="password" autocomplete="new-password" />
+    </div>
+    <div class="form-group">
+      <label>Confirm new password</label>
+      <input id="nPw2" type="password" autocomplete="new-password" />
+    </div>
+    <div id="nErr" style="color:#ff3b30; font-size:12px; margin-bottom:10px; display:none;"></div>
+    <div class="modal-actions">
+      <button class="btn btn-sec" id="nCancel" type="button">Later</button>
+      <button class="btn" id="nSave" type="button">Save password</button>
+    </div>
+  `;
+  backdrop.appendChild(modal);
+  document.body.appendChild(backdrop);
+  const close = () => { if (backdrop.parentNode) document.body.removeChild(backdrop); };
+  backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
+  modal.querySelector("#nCancel").onclick = close;
+
+  const errEl = modal.querySelector("#nErr");
+  const save = async () => {
+    const a = modal.querySelector("#nPw1").value;
+    const b = modal.querySelector("#nPw2").value;
+    errEl.style.display = "none";
+    if (a.length < 8) { errEl.textContent = "Use at least 8 characters."; errEl.style.display = "block"; return; }
+    if (a !== b) { errEl.textContent = "Those two don't match."; errEl.style.display = "block"; return; }
+    const btn = modal.querySelector("#nSave");
+    btn.disabled = true;
+    btn.textContent = "Saving…";
+    try {
+      const { error } = await sb.auth.updateUser({ password: a });
+      if (error) throw error;
+      close();
+      showToast("Password updated — you're signed in", "success");
+      loadRemoteState({ silent: true });
+    } catch (e) {
+      errEl.textContent = e.message || "Couldn't update the password";
+      errEl.style.display = "block";
+      btn.disabled = false;
+      btn.textContent = "Save password";
+    }
+  };
+  modal.querySelector("#nSave").onclick = save;
+  modal.querySelector("#nPw2").addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
+  modal.querySelector("#nPw1").focus();
+}
+
 function openAuthModal() {
   const existing = document.querySelector(".auth-backdrop");
   if (existing) return;
@@ -4811,49 +5013,83 @@ function openAuthModal() {
   backdrop.className = "modal-backdrop auth-backdrop";
   const modal = document.createElement("div");
   modal.className = "modal";
-  let mode = "signin";
+  let mode = "signin";   // "signin" | "signup" | "reset"
+
+  const TITLE = { signin: "Sign in", signup: "Create account", reset: "Reset password" };
+  const BLURB = {
+    signin: "Sign in to sync your tasks across devices.",
+    signup: "Your tasks sync across any device you sign in on.",
+    reset: "Enter your email and we'll send a link that lets you set a new password.",
+  };
+  const ACTION = { signin: "Sign in", signup: "Sign up", reset: "Send reset link" };
 
   const renderForm = () => {
     modal.innerHTML = `
-      <h2 id="authTitle">${mode === "signin" ? "Sign in" : "Create account"}</h2>
-      <p style="font-size:13px; color:#6e6e73; margin-bottom:14px;">
-        ${mode === "signin" ? "Sign in to sync your tasks across devices." : "Your tasks sync across any device you sign in on."}
-      </p>
+      <h2 id="authTitle">${TITLE[mode]}</h2>
+      <p style="font-size:13px; color:#6e6e73; margin-bottom:14px;">${BLURB[mode]}</p>
       <div class="form-group">
         <label>Email</label>
         <input id="aEmail" type="email" autocomplete="email" />
       </div>
+      ${mode === "reset" ? "" : `
       <div class="form-group">
         <label>Password</label>
         <input id="aPassword" type="password" autocomplete="${mode === "signin" ? "current-password" : "new-password"}" />
-      </div>
+      </div>`}
+      ${mode === "signin" ? `
+      <button type="button" id="aForgot"
+        style="background:none; border:none; padding:0; margin:-4px 0 10px; color:#007aff; font-size:12px; cursor:pointer; font-family:inherit;">
+        Forgot your password?
+      </button>` : ""}
       <div id="aError" style="color:#ff3b30; font-size:12px; margin-bottom:10px; display:none;"></div>
       <div id="aInfo" style="color:#34c759; font-size:12px; margin-bottom:10px; display:none;"></div>
       <div class="modal-actions" style="justify-content: space-between; align-items:center;">
-        <button class="btn btn-sec" id="aToggle" type="button">${mode === "signin" ? "Need an account? Sign up" : "Have an account? Sign in"}</button>
-        <button class="btn" id="aSubmit" type="button">${mode === "signin" ? "Sign in" : "Sign up"}</button>
+        <button class="btn btn-sec" id="aToggle" type="button">${mode === "reset" ? "Back to sign in" : (mode === "signin" ? "Need an account? Sign up" : "Have an account? Sign in")}</button>
+        <button class="btn" id="aSubmit" type="button">${ACTION[mode]}</button>
       </div>
     `;
-    modal.querySelector("#aToggle").onclick = () => { mode = mode === "signin" ? "signup" : "signin"; renderForm(); };
+    modal.querySelector("#aToggle").onclick = () => {
+      mode = mode === "reset" ? "signin" : (mode === "signin" ? "signup" : "signin");
+      renderForm();
+    };
+    const forgot = modal.querySelector("#aForgot");
+    if (forgot) forgot.onclick = () => {
+      const typed = modal.querySelector("#aEmail").value.trim();
+      mode = "reset";
+      renderForm();
+      if (typed) modal.querySelector("#aEmail").value = typed;
+    };
     modal.querySelector("#aSubmit").onclick = submit;
     const pw = modal.querySelector("#aPassword");
-    pw.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    if (pw) pw.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    modal.querySelector("#aEmail").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && mode === "reset") submit();
+    });
     modal.querySelector("#aEmail").focus();
   };
 
   const submit = async () => {
     const email = modal.querySelector("#aEmail").value.trim();
-    const password = modal.querySelector("#aPassword").value;
+    const pwEl = modal.querySelector("#aPassword");
+    const password = pwEl ? pwEl.value : "";
     const errEl = modal.querySelector("#aError");
     const infoEl = modal.querySelector("#aInfo");
     errEl.style.display = "none";
     infoEl.style.display = "none";
-    if (!email || !password) { errEl.textContent = "Enter email and password."; errEl.style.display = "block"; return; }
+    if (!email) { errEl.textContent = "Enter your email."; errEl.style.display = "block"; return; }
+    if (mode !== "reset" && !password) { errEl.textContent = "Enter your password."; errEl.style.display = "block"; return; }
     const btn = modal.querySelector("#aSubmit");
     btn.disabled = true;
     btn.textContent = "Working…";
     try {
-      if (mode === "signin") {
+      if (mode === "reset") {
+        const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: recoveryRedirectUrl() });
+        if (error) throw error;
+        infoEl.textContent = `Reset link sent to ${email}. Open it on this device — it signs you in so you can set a new password.`;
+        infoEl.style.display = "block";
+        btn.disabled = true;
+        btn.textContent = "Sent";
+      } else if (mode === "signin") {
         const { error } = await sb.auth.signInWithPassword({ email, password });
         if (error) throw error;
         document.body.removeChild(backdrop);
@@ -4876,7 +5112,7 @@ function openAuthModal() {
       errEl.textContent = e.message || "Auth failed";
       errEl.style.display = "block";
       btn.disabled = false;
-      btn.textContent = mode === "signin" ? "Sign in" : "Sign up";
+      btn.textContent = ACTION[mode];
     }
   };
 
@@ -4899,6 +5135,14 @@ async function initAuth() {
     sb.auth.onAuthStateChange((event, session) => {
       const prev = currentUser?.id;
       currentUser = session?.user || null;
+      if (event === "PASSWORD_RECOVERY" && currentUser && !recoveryHandled) {
+        // Arrived from a reset email: the session is live but the password is
+        // still the forgotten one, so collect a new one before anything else.
+        recoveryHandled = true;
+        setSyncStatus("☁ Signed in");
+        openNewPasswordModal();
+        return;
+      }
       if (currentUser && currentUser.id !== prev) {
         loadRemoteState({ silent: true });
       } else if (!currentUser) {
@@ -4910,7 +5154,12 @@ async function initAuth() {
     console.error("onAuthStateChange setup failed:", e);
   }
 
-  if (currentUser) {
+  if (currentUser && looksLikeRecoveryUrl() && !recoveryHandled) {
+    // The event may have fired before the listener above was attached.
+    recoveryHandled = true;
+    setSyncStatus("☁ Signed in");
+    openNewPasswordModal();
+  } else if (currentUser) {
     loadRemoteState({ silent: true });
   } else {
     setSyncStatus("☁ Sign in");
