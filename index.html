@@ -1132,11 +1132,12 @@ function moveTasksToMonth(ids, newProjectId, targetMonth, duplicate) {
       delete t.groupId;
     }
     changed = true;
-    if (!state.months.includes(targetMonth)) state.months.push(targetMonth);
     const proj = state.projects.find(p => p.id === pid);
     if (proj && !proj.months.includes(targetMonth)) proj.months.push(targetMonth);
   });
   if (!changed) return;
+  // After the loop, so tasks still being moved aren't carried into the new month too.
+  ensureMonth(targetMonth);
   pruneEmptyGroups();
   state.activeMonth = targetMonth;
   state.anchorDate = `${targetMonth}-01`;
@@ -1146,6 +1147,7 @@ function moveTasksToMonth(ids, newProjectId, targetMonth, duplicate) {
 
 function moveTasks(ids, newProjectId, newDate, duplicate) {
   let changed = false;
+  const touched = new Set();
   ids.forEach(id => {
     const t = state.tasks.find(x => x.id === id);
     if (!t) return;
@@ -1169,11 +1171,13 @@ function moveTasks(ids, newProjectId, newDate, duplicate) {
       changed = true;
     }
     const m = date.slice(0, 7);
-    if (!state.months.includes(m)) state.months.push(m);
+    touched.add(m);
     const proj = state.projects.find(p => p.id === pid);
     if (proj && !proj.months.includes(m)) proj.months.push(m);
   });
   if (!changed) return;
+  // After the loop, so tasks still being moved aren't carried into the new month too.
+  touched.forEach(ensureMonth);
   pruneEmptyGroups();
   saveState();
   render();
@@ -1268,7 +1272,7 @@ function moveTaskToNextDay(taskId) {
   t.date = newDate;
   delete t.groupId;
   const newMonth = newDate.slice(0, 7);
-  if (!state.months.includes(newMonth)) state.months.push(newMonth);
+  ensureMonth(newMonth);
   const proj = state.projects.find(p => p.id === t.projectId);
   if (proj && !proj.months.includes(newMonth)) proj.months.push(newMonth);
   saveState();
@@ -1280,12 +1284,12 @@ function rollOverUnfinished(fromDate) {
   if (movers.length === 0) { alert("No unfinished tasks to move."); return; }
   if (!confirm(`Move ${movers.length} unfinished task(s) from ${fromDate} to ${toDate}?`)) return;
   const newMonth = toDate.slice(0,7);
-  if (!state.months.includes(newMonth)) state.months.push(newMonth);
   movers.forEach(t => {
     t.date = toDate;
     const proj = state.projects.find(p => p.id === t.projectId);
     if (proj && !proj.months.includes(newMonth)) proj.months.push(newMonth);
   });
+  ensureMonth(newMonth);
   saveState();
   render();
 }
@@ -1466,6 +1470,23 @@ function carryUnfinishedToMonth(targetMonth, sourceMonth) {
   return carried;
 }
 
+// Every path that brings a month into existence goes through here — the
+// "+ Month" button, the picker, Today, clicking a day, moving or adding a task
+// into a month that doesn't exist yet — so a new month always inherits the
+// previous month's projects and open tasks. Carries forward only: a month
+// created before every existing one starts empty rather than pulling later
+// work back into the past.
+function ensureMonth(mk) {
+  if (state.months.includes(mk)) return 0;
+  state.months.push(mk);
+  const source = neighborMonthFor(mk);
+  if (!source || source > mk) return 0;
+  carryProjectsToMonth(mk, source);
+  const carried = carryUnfinishedToMonth(mk, source);
+  if (carried) showToast(`Carried ${carried} open task${carried > 1 ? "s" : ""} from ${monthLabel(source)}`, "success");
+  return carried;
+}
+
 function deleteMonth(m, skipConfirm = false) {
   if (state.months.length <= 1) {
     alert("Can't delete the only month — add another month first.");
@@ -1514,17 +1535,11 @@ function addNextFutureMonth() {
   const [y, m] = last.split("-").map(Number);
   const d = new Date(y, m, 1);
   const nk = monthKey(d);
-  if (!state.months.includes(nk)) state.months.push(nk);
-  // Carry from the month that actually precedes the new one, not whichever
-  // tab happens to be open.
-  const source = neighborMonthFor(nk);
-  carryProjectsToMonth(nk, source);
-  const carried = carryUnfinishedToMonth(nk, source);
+  ensureMonth(nk);
   state.activeMonth = nk;
   state.anchorDate = isoDate(d);
   saveState();
   render();
-  if (carried) showToast(`Carried ${carried} open task${carried > 1 ? "s" : ""} from ${monthLabel(source)}`, "success");
 }
 
 function openMonthPickerDropdown(anchor) {
@@ -1552,20 +1567,12 @@ function openMonthPickerDropdown(anchor) {
     item.onmouseleave = () => item.style.background = "";
     item.onclick = () => {
       menu.remove();
-      const isNew = !state.months.includes(opt);
-      if (isNew) state.months.push(opt);
-      let carried = 0, source = null;
-      if (isNew) {
-        source = neighborMonthFor(opt);
-        carryProjectsToMonth(opt, source);
-        carried = carryUnfinishedToMonth(opt, source);
-      }
+      ensureMonth(opt);
       state.activeMonth = opt;
       const [y, m] = opt.split("-").map(Number);
       state.anchorDate = isoDate(new Date(y, m-1, 1));
       saveState();
       render();
-      if (carried) showToast(`Carried ${carried} open task${carried > 1 ? "s" : ""} from ${monthLabel(source)}`, "success");
     };
     menu.appendChild(item);
   });
@@ -2022,12 +2029,7 @@ function renderMonth() {
     }
     cell.onclick = () => {
       const newMonth = dateStr.slice(0,7);
-      const source = state.activeMonth;
-      const isNew = !state.months.includes(newMonth);
-      if (isNew) {
-        state.months.push(newMonth);
-        carryProjectsToMonth(newMonth, source);
-      }
+      ensureMonth(newMonth);
       state.anchorDate = dateStr;
       state.view = "day";
       state.activeMonth = newMonth;
@@ -2202,7 +2204,7 @@ function renderUnfinishedPanel() {
         state.anchorDate = t.date;
         state.view = "day";
         const mk = t.date.slice(0, 7);
-        if (!state.months.includes(mk)) state.months.push(mk);
+        ensureMonth(mk);
         state.activeMonth = mk;
         saveState();
         render();
@@ -2475,7 +2477,7 @@ function startInlineAdd(container, projectId, dateStr) {
     const val = input.value.trim();
     if (val) {
       const taskMonth = dateStr.slice(0, 7);
-      if (!state.months.includes(taskMonth)) state.months.push(taskMonth);
+      ensureMonth(taskMonth);
       const proj = state.projects.find(p => p.id === projectId);
       if (proj && !proj.months.includes(taskMonth)) proj.months.push(taskMonth);
       const nt = { id: uid(), projectId, title: val, date: dateStr, status: "todo" };
@@ -2945,7 +2947,7 @@ function attachTaskReorderDrop(el, targetTask) {
 
 function moveTasksToPosition(ids, targetTask, mode, duplicate) {
   const newMonth = targetTask.date.slice(0, 7);
-  if (!state.months.includes(newMonth)) state.months.push(newMonth);
+  ensureMonth(newMonth);
   const proj = state.projects.find(p => p.id === targetTask.projectId);
   if (proj && !proj.months.includes(newMonth)) proj.months.push(newMonth);
 
@@ -3079,7 +3081,7 @@ function openTaskModal(prefill = {}) {
     if (!projectId) { alert("Please select or create a project."); return; }
     if (!date) { alert("Please pick a date."); return; }
     const taskMonth = date.slice(0,7);
-    if (!state.months.includes(taskMonth)) state.months.push(taskMonth);
+    ensureMonth(taskMonth);
     const proj = state.projects.find(p => p.id === projectId);
     if (proj && !proj.months.includes(taskMonth)) proj.months.push(taskMonth);
     const nt = { id: uid(), projectId, title, date, status };
@@ -3443,14 +3445,14 @@ document.addEventListener("keydown", (e) => {
 document.getElementById("todayBtn").onclick = () => {
   state.anchorDate = isoDate(new Date());
   const k = monthKey(new Date());
-  if (!state.months.includes(k)) state.months.push(k);
+  ensureMonth(k);
   state.activeMonth = k;
   saveState(); render();
 };
 
 function syncActiveMonth() {
   const k = state.anchorDate.slice(0,7);
-  if (!state.months.includes(k)) state.months.push(k);
+  ensureMonth(k);
   state.activeMonth = k;
 }
 
@@ -4743,7 +4745,7 @@ function applyImportPlan(plan) {
       projMap[key] = pid;
     }
     const m = t.date.slice(0, 7);
-    if (!state.months.includes(m)) state.months.push(m);
+    ensureMonth(m);
     const proj = state.projects.find(x => x.id === pid);
     if (proj && !proj.months.includes(m)) proj.months.push(m);
     touchedMonths.add(m);
@@ -4789,7 +4791,7 @@ async function handleQuickAdd(text) {
     const projectId = match ? match.id : addProject(projectName);
 
     const taskMonth = date.slice(0, 7);
-    if (!state.months.includes(taskMonth)) state.months.push(taskMonth);
+    ensureMonth(taskMonth);
     const proj = state.projects.find(p => p.id === projectId);
     if (proj && !proj.months.includes(taskMonth)) proj.months.push(taskMonth);
 
